@@ -6,6 +6,8 @@
  *   php helper.php <тека BookStack> token admin|<id користувача> <назва> <днів>
  *   php helper.php <тека BookStack> revoke <token_id>
  *   php helper.php <тека BookStack> settings <назва сайту>
+ *   php helper.php <тека BookStack> link <id користувача> <sha256 ключа>   (посилання групи)
+ *   php helper.php <тека BookStack> forget <id користувача>                 (скинути «Запам'ятати мене»)
  */
 
 use BookStack\Api\ApiToken;
@@ -39,6 +41,16 @@ switch ($action) {
 
     case 'revoke':
         ApiToken::query()->where('token_id', '=', $argv[3])->delete();
+        break;
+
+    case 'link':
+        $user = User::query()->findOrFail((int) $argv[3]);
+        setting()->putUser($user, 'lessons-link', $argv[4]);
+        $user->forceFill(['remember_token' => Str::random(60)])->saveQuietly();
+        break;
+
+    case 'forget':
+        User::query()->findOrFail((int) $argv[3])->forceFill(['remember_token' => Str::random(60)])->saveQuietly();
         break;
 
     case 'settings':

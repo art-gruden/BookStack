@@ -6,13 +6,16 @@
   sudo lessons publish <№|id> [-t «Тема»] [-r кімната] [--force]
   sudo lessons groups                групи, книги, кількість записів
   sudo lessons setup                 створити/оновити групи з groups.conf
-  sudo lessons password <кімната>    новий пароль спільного логіна групи
+  sudo lessons link [кімната]        посилання для входу групи (без кімнати — усі)
+  sudo lessons link <кімната> --new  нове посилання й пароль; старі перестають діяти, усі виходять
+  sudo lessons password <кімната>    новий пароль спільного логіна групи (посилання не змінюється)
   sudo lessons leader add <кімната> <email> <Ім'я>
   sudo lessons leader remove <кімната> <email>
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import http.client
 import json
@@ -93,9 +96,10 @@ def slug(room: str) -> str:
 
 def load_state() -> dict:
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {"books": {}, "published": {}}
+        state = {}
+    return {"books": {}, "published": {}, "links": {}, **state}
 
 
 def save_state(state: dict) -> None:
@@ -216,6 +220,22 @@ def new_password() -> str:
     return "-".join("".join(secrets.choice(ALPHABET) for _ in range(4)) for _ in range(4))
 
 
+def shared_user(users: list[dict], room: str) -> dict | None:
+    return next((u for u in users if u.get("external_auth_id") == f"shared:{room}"), None)
+
+
+def new_link(env: dict, state: dict, room: str, user_id: int) -> None:
+    """Ключ знає лише цей сервер (state.json, 0600); BookStack отримує його SHA-256."""
+    key = slug(room) + "-" + "".join(secrets.choice(ALPHABET) for _ in range(28))
+    helper(env, "link", str(user_id), hashlib.sha256(key.encode()).hexdigest())
+    state["links"][room] = key
+    save_state(state)
+
+
+def link_url(env: dict, state: dict, room: str) -> str:
+    return f"{env['BASE_URL']}/g/{state['links'][room]}"
+
+
 def grant(role_id: int, *actions: str) -> dict:
     return {"role_id": role_id, **{a: a in actions for a in ("view", "create", "update", "delete")}}
 
@@ -264,7 +284,7 @@ def enforce_book_access(api: Api, book_id: int, ours: list[dict]) -> None:
 
 
 def cmd_setup(env: dict, _args) -> None:
-    groups, state, created = load_groups(), load_state(), []
+    groups, state, created, linked = load_groups(), load_state(), [], []
     domain = urlsplit(env["BASE_URL"]).hostname
     with AdminApi(env) as api:
         roles, users = api.all("roles"), api.all("users")
@@ -281,13 +301,22 @@ def cmd_setup(env: dict, _args) -> None:
             book = ensure_book(api, state, room, name)
             enforce_book_access(api, book, [grant(pupil, "view"), grant(leader, "view", "create", "update"),
                                             grant(service_role, "view", "create", "update", "delete")])
-            if not any(u.get("external_auth_id") == f"shared:{room}" for u in users):
+            shared = shared_user(users, room)
+            fresh = shared is None
+            if fresh:
                 user = {"name": name, "email": f"{slug(room)}@{domain}", "language": "uk", "roles": [pupil],
                         "external_auth_id": f"shared:{room}", "password": new_password()}
-                api.call("POST", "users", user)
+                shared = api.call("POST", "users", user)
                 created.append(user)
+            if fresh or room not in state["links"]:
+                new_link(env, state, room, shared["id"])
+                linked.append(room)
     if not env.get("API_TOKEN"):
         save_env({"API_TOKEN": helper(env, "token", str(service["id"]), "lessons publish", "36500")})
+    if linked:
+        print("\nПосилання для входу груп (показати ще раз: sudo lessons link):")
+        for room in linked:
+            print(f"  {groups[room]}\n    {link_url(env, state, room)}")
     if created:
         print("\nСпільні логіни груп (паролі показано один раз, збережіть їх):")
         for u in created:
@@ -305,12 +334,36 @@ def require_room(room: str) -> None:
 def cmd_password(env: dict, args) -> None:
     require_room(args.room)
     with AdminApi(env) as api:
-        user = next((u for u in api.all("users") if u.get("external_auth_id") == f"shared:{args.room}"), None)
+        user = shared_user(api.all("users"), args.room)
         if not user:
             die("спільного логіна ще немає: sudo lessons setup")
         pw = new_password()
         api.call("PUT", f"users/{user['id']}", {"password": pw})
+    helper(env, "forget", str(user["id"]))
     print(f"логін:  {user['email']}\nпароль: {pw}")
+
+
+def cmd_link(env: dict, args) -> None:
+    groups, state = load_groups(), load_state()
+    if args.new:
+        if not args.room:
+            die("вкажіть кімнату: sudo lessons link <кімната> --new")
+        require_room(args.room)
+        with AdminApi(env) as api:
+            user = shared_user(api.all("users"), args.room)
+            if not user:
+                die("групу ще не створено: sudo lessons setup")
+            pw = new_password()
+            api.call("PUT", f"users/{user['id']}", {"password": pw})
+        new_link(env, state, args.room, user["id"])
+        print("Старі посилання й пароль більше не діють, усі пристрої групи вийшли.\n")
+        print(f"посилання: {link_url(env, state, args.room)}\nлогін:     {user['email']}\nпароль:    {pw}")
+        return
+    if args.room:
+        require_room(args.room)
+    for room in [args.room] if args.room else groups:
+        print(f"{groups[room]}\n  " + (link_url(env, state, room) if room in state["links"]
+                                      else "ще немає: sudo lessons setup"))
 
 
 def cmd_leader(env: dict, args) -> None:
@@ -492,6 +545,8 @@ def main() -> None:
     sub.add_parser("groups").set_defaults(func=cmd_groups)
     sub.add_parser("setup").set_defaults(func=cmd_setup)
     p = sub.add_parser("password"); p.add_argument("room"); p.set_defaults(func=cmd_password)
+    p = sub.add_parser("link"); p.add_argument("room", nargs="?"); p.add_argument("--new", action="store_true")
+    p.set_defaults(func=cmd_link)
     p = sub.add_parser("leader"); p.add_argument("action", choices=["add", "remove"]); p.add_argument("room")
     p.add_argument("email"); p.add_argument("name", nargs="*"); p.set_defaults(func=cmd_leader)
     args = ap.parse_args()

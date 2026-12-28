@@ -222,10 +222,14 @@ fi
 [ ! -f "$NGX_SITE" ] || cp -a "$NGX_SITE" "$STATE_DIR/nginx-site.bak"
 cat > "$NGX_SITE" <<EOF
 # створено install-bookstack.sh
+# Посилання груп (/g/<ключ>) дають доступ, тому не потрапляють у журнал
+map "\$request_uri \$http_referer" \$lessons_log { "~(^| https?://[^/]+)/g/" 0; default 1; }
+
 server {
     listen 80;
     listen [::]:80;
     server_name $DOMAIN;
+    access_log /var/log/nginx/access.log combined if=\$lessons_log;
     return 301 https://\$host\$request_uri;
 }
 
@@ -239,6 +243,8 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_session_cache shared:lessons_ssl:5m;
     ssl_session_timeout 1d;
+
+    access_log /var/log/nginx/access.log combined if=\$lessons_log;
 
     root $APP_DIR/public;
     index index.php;
@@ -326,6 +332,7 @@ lessons setup
 echo; log "Готово: https://$DOMAIN  (BookStack $(cat "$APP_DIR/version"))"
 cat <<EOF
    Опублікувати запис:   sudo lessons
+   Посилання груп:       sudo lessons link
    Додати ведучого:      sudo lessons leader add <кімната> <email> <Ім'я>
    Змінити групи:        $CONF_DIR/groups.conf, потім sudo lessons setup
 EOF
